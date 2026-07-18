@@ -26,7 +26,28 @@ namespace asynclog {
 // 构造函数
 // ============================================================================
 
-FileSink::FileSink(const Config& cfg) : cfg_(cfg) {
+FileSink::FileSink(const std::string& log_dir,
+                   const std::string& base_name,
+                   size_t max_file_size,
+                   bool daily_roll)
+    : log_dir_(log_dir)
+    , base_name_(base_name)
+    , max_file_size_(max_file_size)
+    , daily_roll_(daily_roll)
+{
+    ensure_log_dir();
+    open_new_file();
+}
+
+void FileSink::open(const std::string& log_dir,
+                    const std::string& base_name,
+                    size_t max_file_size,
+                    bool daily_roll)
+{
+    log_dir_       = log_dir;
+    base_name_     = base_name;
+    max_file_size_ = max_file_size;
+    daily_roll_    = daily_roll;
     ensure_log_dir();
     open_new_file();
 }
@@ -46,9 +67,9 @@ FileSink::~FileSink() {
 void FileSink::ensure_log_dir() {
     // mkdir 如果目录已存在会返回 -1 且 errno=EEXIST，这是正常的
     // 0755: rwxr-xr-x  (owner 可读写执行，group 和 others 只读执行)
-    int ret = ASYNCLOG_MKDIR(cfg_.log_dir.c_str(), 0755);
+    int ret = ASYNCLOG_MKDIR(log_dir_.c_str(), 0755);
     if (ret != 0 && errno != EEXIST) {
-        std::cerr << "[FileSink] Failed to create log directory: " << cfg_.log_dir
+        std::cerr << "[FileSink] Failed to create log directory: " << log_dir_
                   << " (errno=" << errno << ": " << strerror(errno) << ")" << std::endl;
     }
 }
@@ -115,12 +136,12 @@ void FileSink::close() {
 
 bool FileSink::should_roll() {
     // 检查 1：按大小切割
-    if (current_file_size_ >= cfg_.max_file_size) {
+    if (current_file_size_ >= max_file_size_) {
         return true;
     }
 
     // 检查 2：按天切割
-    if (cfg_.daily_roll) {
+    if (daily_roll_) {
         int today = today_day();
         // file_create_day_ == 0 表示刚初始化，还没写入过，不切
         if (file_create_day_ != 0 && today != file_create_day_) {
@@ -168,11 +189,11 @@ void FileSink::do_roll() {
 // ============================================================================
 
 std::string FileSink::make_log_path() const {
-    return cfg_.log_dir + "/" + cfg_.base_name + ".log";
+    return log_dir_ + "/" + base_name_ + ".log";
 }
 
 std::string FileSink::make_roll_path(const std::string& date_str, int seq) const {
-    std::string path = cfg_.log_dir + "/" + cfg_.base_name + "_" + date_str;
+    std::string path = log_dir_ + "/" + base_name_ + "_" + date_str;
     if (seq > 0) {
         path += "." + std::to_string(seq);
     }

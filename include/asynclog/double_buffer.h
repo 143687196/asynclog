@@ -52,11 +52,17 @@ public:
         const char* cdata() const noexcept { return data.data(); }
     };
 
-    explicit DoubleBuffer(size_t capacity = 256 * 1024,
-                          size_t swap_threshold = 0);
+    /** 默认构造：创建空缓冲区，需调用 open() 后才可用 */
+    DoubleBuffer() = default;
+
+    /** 构造并立即分配缓冲区 */
+    explicit DoubleBuffer(size_t capacity, size_t swap_threshold = 0);
 
     DoubleBuffer(const DoubleBuffer&) = delete;
     DoubleBuffer& operator=(const DoubleBuffer&) = delete;
+
+    /** 分配缓冲区（仅在默认构造后调用） */
+    void open(size_t capacity, size_t swap_threshold = 0);
 
     // ===== 生产者接口（多线程安全，内部用轻量锁序列化） =====
 
@@ -103,10 +109,17 @@ private:
 // ============================================================================
 
 inline DoubleBuffer::DoubleBuffer(size_t capacity, size_t swap_threshold) {
+    open(capacity, swap_threshold);
+}
+
+inline void DoubleBuffer::open(size_t capacity, size_t swap_threshold) {
     buffers_[0].data.resize(capacity);
     buffers_[0].capacity = capacity;
     buffers_[1].data.resize(capacity);
     buffers_[1].capacity = capacity;
+    buffers_[0].size.store(0, std::memory_order_relaxed);
+    buffers_[1].size.store(0, std::memory_order_relaxed);
+    front_idx_.store(0, std::memory_order_relaxed);
     swap_threshold_ = (swap_threshold > 0 && swap_threshold < capacity)
                       ? swap_threshold : capacity * 80 / 100;
 }

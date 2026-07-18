@@ -1,17 +1,15 @@
 /**
  * @file logger.cpp
- * @brief Logger 单例实现 — 信号处理 + 后端消费循环 + 初始化/退出
+ * @brief Logger 单例实现 — 初始化、后端消费循环、信号处理、退出
  */
 
 #include "asynclog/logger.h"
-#include <cstring>    // strrchr
-#include <iostream>   // cerr
 #include <cstdio>     // snprintf
+#include <cstring>    // memset
+#include <iostream>   // cerr
 
-// 跨平台头文件
 #ifdef _WIN32
-  #include <windows.h>   // GetLocalTime for timestamp
-  #define localtime_r(t, tm) localtime_s(tm, t)  // MinGW localtime_s vs POSIX localtime_r
+  #include <windows.h>
 #else
   #include <csignal>     // sigaction, sigemptyset, SIGINT, SIGTERM
   #include <sys/time.h>  // gettimeofday
@@ -20,198 +18,181 @@
 namespace asynclog {
 
 // ============================================================================
-// 信号处理 — 全局状态
+// 信号处理 — 只涉及文件内部的两个 static
 // ============================================================================
 
-namespace signal_handler {
+// 信号处理函数必须是 C 风格的裸函数（POSIX 要求），只能访问 static/全局变量
+// 所以放在这里做 static，不放在 Logger 类里
 
-    std::atomic<bool> g_running{true};
+static std::atomic<bool> s_running{true};
 
 #ifndef _WIN32
-    // POSIX 信号处理函数
-    // 只做一件事：设置原子标志位，不调用任何非信号安全的函数
-    static void handler(int /*sig*/) {
-        g_running.store(false, std::memory_order_release);
-    }
-
-    void setup() {
-        struct sigaction sa;
-        std::memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = handler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = 0;
-
-        // SIGINT:  Ctrl+C
-        // SIGTERM: kill 默认信号
-        sigaction(SIGINT,  &sa, nullptr);
-        sigaction(SIGTERM, &sa, nullptr);
-    }
-#else
-    // Windows: 信号处理简化（MinGW 不完全支持 POSIX 信号）
-    // 在 Windows 上通过 Ctrl+C 关闭时直接刷盘退出
-    void setup() {
-        // Windows 上的优雅退出通过 shutdown() 手动触发
-        // signal() 在 Windows 上的行为与 POSIX 不同，这里不做注册
-    }
+static void signal_handler(int /*sig*/) {
+    // 信号安全规则：这里绝不能调 printf、malloc、cout、任何加锁操作
+    // atomic<bool>::store() 在硬件上只是一条 LOCK XCHG 指令，永远安全
+    s_running.store(false, std::memory_order_release);
+}
 #endif
 
-}  // namespace signal_handler
+static void setup_signal_handlers() {
+#ifndef _WIN32
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT,  &sa, nullptr);   // Ctrl+C
+    sigaction(SIGTERM, &sa, nullptr);   // kill 默认信号
+#endif
+}
+
+// ============================================================================
+// 时间戳辅助 — 提取平台差异
+// ============================================================================
+
+#ifdef _WIN32
+static void get_current_time(int& year, int& month, int& day,
+                             int& hour, int& min, int& sec, int& ms) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    year = st.wYear; month = st.wMonth; day = st.wDay;
+    hour = st.wHour; min = st.wMinute; sec = st.wSecond;
+    ms   = st.wMilliseconds;
+}
+#else
+static void get_current_time(int& year, int& month, int& day,
+                             int& hour, int& min, int& sec, int& ms) {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    struct tm tm_buf;
+    localtime_r(&tv.tv_sec, &tm_buf);
+    year = tm_buf.tm_year + 1900; month = tm_buf.tm_mon + 1;
+    day  = tm_buf.tm_mday;
+    hour = tm_buf.tm_hour; min = tm_buf.tm_min; sec = tm_buf.tm_sec;
+    ms   = static_cast<int>(tv.tv_usec / 1000);
+}
+#endif
+
+void Logger::append_timestamp(std::string& out) {
+    int y, m, d, h, mi, s, ms;
+    get_current_time(y, m, d, h, mi, s, ms);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "[%04d-%02d-%02d %02d:%02d:%02d.%03d] ",
+                  y, m, d, h, mi, s, ms);
+    out += buf;
+}
 
 // ============================================================================
 // Logger 实现
 // ============================================================================
 
 void Logger::init(const Config& cfg) {
-    if (started_.load(std::memory_order_acquire)) {
-        std::cerr << "[Logger] Already initialized, ignoring duplicate init()" << std::endl;
+    if (initialized_.load(std::memory_order_relaxed)) {
+        std::cerr << "[Logger] Already initialized" << std::endl;
         return;
     }
 
-    cfg_ = cfg;
+    config_ = cfg;
 
-    // 1. 初始化双缓冲（用 unique_ptr 管理，因为 DoubleBuffer 不可拷贝/移动）
-    double_buffer_ = std::make_unique<DoubleBuffer>(cfg_.buffer_size);
+    // 1. 双缓冲
+    buffer_.open(cfg.buffer_size);
 
-    // 2. 初始化文件输出
-    file_cfg_.log_dir   = cfg_.log_dir;
-    file_cfg_.base_name = cfg_.base_name;
-    file_cfg_.max_file_size = cfg_.max_file_size;
-    file_cfg_.daily_roll    = cfg_.daily_roll;
-    file_sink_ = std::make_unique<FileSink>(file_cfg_);
+    // 2. 文件输出
+    sink_.open(cfg.log_dir, cfg.base_name, cfg.max_file_size, cfg.daily_roll);
 
-    // 3. 注册信号处理
-    signal_handler::setup();
+    // 3. 信号处理
+    setup_signal_handlers();
 
-    // 4. 启动后端消费线程
-    started_.store(true, std::memory_order_release);
+    // 4. 启动后端线程
+    initialized_.store(true, std::memory_order_relaxed);
     backend_thread_ = std::thread(&Logger::backend_loop, this);
 
-    // 5. 输出启动日志
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "AsyncLog initialized: dir=%s/%s.log level=DEBUG buffer=%zuKB max_size=%zuMB",
-                  cfg_.log_dir.c_str(), cfg_.base_name.c_str(),
-                  cfg_.buffer_size / 1024,
-                  cfg_.max_file_size / (1024 * 1024));
-    log(LogLevel::INFO, "logger.cpp", 0, buf);
+    // 5. 记录初始化完成
+    LOG_INFO("AsyncLog initialized: {}/{}.log buffer={}KB max_size={}MB",
+             cfg.log_dir, cfg.base_name,
+             cfg.buffer_size / 1024,
+             cfg.max_file_size / (1024 * 1024));
 }
 
 Logger::~Logger() {
     try {
-        if (started_.load(std::memory_order_acquire)) {
+        if (initialized_.load(std::memory_order_relaxed)) {
             shutdown();
         }
-    } catch (...) {
-        // 析构函数不抛出异常
-    }
+    } catch (...) {}
 }
 
 void Logger::shutdown() {
-    if (!started_.load(std::memory_order_acquire)) return;
+    if (!initialized_.load(std::memory_order_relaxed)) return;
 
-    // 1. 标记停止
-    signal_handler::g_running.store(false, std::memory_order_release);
+    // 1. 设置停止标志，强制交换残留数据
+    s_running.store(false, std::memory_order_release);
+    buffer_.try_swap();
 
-    // 2. 强制 swap：把前端缓冲区残余数据交到后端
-    if (double_buffer_) {
-        double_buffer_->try_swap();
-    }
-
-    // 3. 等待后端线程结束
+    // 2. 等待后端线程退出
     if (backend_thread_.joinable()) {
         backend_thread_.join();
     }
 
-    // 4. 刷盘并关闭文件
-    if (file_sink_) {
-        file_sink_->flush();
-        file_sink_->close();
-    }
+    // 3. 最后刷盘
+    sink_.flush();
+    sink_.close();
 
-    started_.store(false, std::memory_order_release);
+    initialized_.store(false, std::memory_order_relaxed);
 }
 
 // ============================================================================
-// 后端消费循环 — 日志异步落盘的心脏
+// 后端消费循环
 // ============================================================================
+
+void Logger::consume_back_buffer() {
+    auto& back = buffer_.back_buffer();
+    size_t len = back.size.load(std::memory_order_acquire);
+    if (len > 0) {
+        sink_.write(back.cdata(), len);
+        buffer_.clear_back();
+    }
+}
 
 void Logger::backend_loop() {
     while (true) {
-        // 阻塞等待：有数据 或 超时
-        double_buffer_->wait_for(cfg_.flush_interval_ms);
+        buffer_.wait_for(config_.flush_interval_ms);
 
-        // 获取后端缓冲区并消费
-        auto& back = double_buffer_->back_buffer();
-        size_t len = back.size.load(std::memory_order_acquire);
+        consume_back_buffer();
 
-        if (len > 0) {
-            file_sink_->write(back.cdata(), len);
-            double_buffer_->clear_back();
-        }
-
-        // 退出检查
-        if (!signal_handler::is_running()) {
-            // 尝试把 front 中残留的数据 swap 到 back
-            double_buffer_->try_swap();
-
-            // 再次消费 back（刚才 swap 过来的）
-            auto& back2 = double_buffer_->back_buffer();
-            size_t len2 = back2.size.load(std::memory_order_acquire);
-            if (len2 > 0) {
-                file_sink_->write(back2.cdata(), len2);
-                double_buffer_->clear_back();
-            }
-
-            // 确认已全部清空
-            if (double_buffer_->both_empty()) {
-                break;
-            }
+        // 收到退出信号 → 强制清空所有残留数据
+        if (!s_running.load(std::memory_order_acquire)) {
+            buffer_.try_swap();      // 把 front 残留数据交换到 back
+            consume_back_buffer();   // 消费掉
+            if (buffer_.both_empty()) break;
         }
     }
 
-    file_sink_->flush();
+    sink_.flush();
 }
 
 // ============================================================================
-// 辅助方法
+// 日志行拼接 — 从 log() 模板中提取出来，放在 .cpp 编译一次
 // ============================================================================
 
-void Logger::append_timestamp(std::string& out) {
-    char buf[64];  // 足够容纳完整时间戳 + 安全边距
-    int ms = 0;
+void Logger::write_log_line(LogLevel lvl, const char* file, int line,
+                            const std::string& msg) {
+    std::string full;
+    full.reserve(msg.size() + 64);
 
-#ifdef _WIN32
-    // Windows: 使用 GetLocalTime
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    int year   = st.wYear;
-    int month  = st.wMonth;
-    int day    = st.wDay;
-    int hour   = st.wHour;
-    int min    = st.wMinute;
-    int sec    = st.wSecond;
-    ms         = st.wMilliseconds;
-#else
-    // POSIX: 使用 gettimeofday + localtime_r
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
+    // [2026-07-14 14:30:05.123] [INFO]  main.cpp:42  user alice login
+    append_timestamp(full);
+    full += "[";
+    full += level_to_str(lvl);
+    full += "] ";
+    full += file;
+    full += ":";
+    full += std::to_string(line);
+    full += "  ";
+    full += msg;
+    full += '\n';
 
-    struct tm tm_buf;
-    localtime_r(&tv.tv_sec, &tm_buf);
-
-    int year   = tm_buf.tm_year + 1900;
-    int month  = tm_buf.tm_mon  + 1;
-    int day    = tm_buf.tm_mday;
-    int hour   = tm_buf.tm_hour;
-    int min    = tm_buf.tm_min;
-    int sec    = tm_buf.tm_sec;
-    ms         = static_cast<int>(tv.tv_usec / 1000);
-#endif
-
-    std::snprintf(buf, sizeof(buf),
-                  "[%04d-%02d-%02d %02d:%02d:%02d.%03d] ",
-                  year, month, day, hour, min, sec, ms);
-    out += buf;
+    buffer_.write(full.data(), full.size());
 }
 
 }  // namespace asynclog
